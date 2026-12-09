@@ -1,18 +1,25 @@
 import { NextResponse } from "next/server";
 import { seedDemoLeads } from "@/lib/seedDemo";
 import { getSessionId } from "@/lib/session";
-import { rateLimit, clientKey } from "@/lib/rateLimit";
+import { enforceRateLimit, friendlyError, isSameOrigin, jsonError, logServerError, readJson } from "@/lib/http";
 
 export const dynamic = "force-dynamic";
 
+/** Idempotent demo seeding; `{ reset: true }` rebuilds the demo set (never touches user leads). */
 export async function POST(req: Request) {
   const sessionId = await getSessionId();
-  const rl = rateLimit(clientKey(req, sessionId) + ":seed", 3, 60000);
-  if (!rl.ok) return NextResponse.json({ error: "Too many requests." }, { status: 429 });
+  const limited = enforceRateLimit(req, sessionId, "seed", 3, 60_000);
+  if (limited) return limited;
+  if (!isSameOrigin(req)) return jsonError(403, "Cross-site request blocked.", { code: "bad_origin" });
+
+  const body = await readJson<{ reset?: boolean }>(req);
+  const reset = body.ok && body.data?.reset === true;
+
   try {
-    const res = await seedDemoLeads();
-    return NextResponse.json(res);
-  } catch (e: any) {
-    return NextResponse.json({ error: e?.message ?? "seed failed" }, { status: 500 });
+    const result = await seedDemoLeads(reset);
+    return NextResponse.json(result);
+  } catch (error) {
+    logServerError("seed", error);
+    return jsonError(503, friendlyError(error, "Demo data could not be prepared."), { code: "seed_failed" });
   }
 }

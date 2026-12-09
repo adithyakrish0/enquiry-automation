@@ -1,55 +1,99 @@
 import { NextResponse } from "next/server";
-import { z } from "zod";
 import { ProcessEnquirySchema, sanitizePastedText } from "@/lib/validation";
-import { processEnquiry } from "@/lib/ai";
-import { createLead, listLeads, ensureSession, cleanupExpired } from "@/lib/db";
+import { AiError, extractLead } from "@/lib/ai";
+import { addActivity, createLead, ensureSession, listLeads, storageMode } from "@/lib/db";
+import { seedDemoLeads } from "@/lib/seedDemo";
 import { getSessionId } from "@/lib/session";
-import { rateLimit, clientKey } from "@/lib/rateLimit";
+import { enforceRateLimit, friendlyError, isSameOrigin, jsonError, logServerError, readJson } from "@/lib/http";
+import { scoringFor } from "@/lib/scoring";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(req: Request) {
   const sessionId = await getSessionId();
-  await ensureSession(sessionId);
-  await cleanupExpired().catch(() => {});
-  const rl = rateLimit(clientKey(req, sessionId) + ":leads:get", 60, 60000);
-  if (!rl.ok) return NextResponse.json({ error: "Too many requests. Please wait a moment." }, { status: 429 });
-  // auto-seed demo leads once
+  const limited = enforceRateLimit(req, sessionId, "leads:list", 120, 60_000);
+  if (limited) return limited;
+
   try {
-    const { seedDemoLeads } = await import("@/lib/seedDemo");
-    await seedDemoLeads();
-  } catch (e) { console.error("seed failed", e); }
-  const leads = await listLeads(sessionId);
-  return NextResponse.json({ leads });
+    await ensureSession(sessionId);
+    let seeded = false;
+    try {
+      const seed = await seedDemoLeads();
+      seeded = seed.seeded;
+    } catch (error) {
+      // A seed failure must not hide the rest of the app, but it is reported to the client.
+      logServerError("leads:seed", error);
+    }
+    const leads = await listLeads(sessionId);
+    return NextResponse.json(
+      {
+        leads,
+        meta: {
+          storage: storageMode(),
+          demoLeads: leads.filter((lead) => lead.isDemo).length,
+          seeded,
+        },
+      },
+      { headers: { "Cache-Control": "no-store" } },
+    );
+  } catch (error) {
+    logServerError("leads:list", error);
+    return jsonError(503, friendlyError(error), { code: "storage_unavailable" });
+  }
 }
 
 export async function POST(req: Request) {
   const sessionId = await getSessionId();
-  await ensureSession(sessionId);
-  const rl = rateLimit(clientKey(req, sessionId) + ":leads:post", 20, 60000);
-  if (!rl.ok) return NextResponse.json({ error: "Too many requests. Please wait a moment." }, { status: 429 });
+  const limited = enforceRateLimit(req, sessionId, "leads:create", 20, 60_000);
+  if (limited) return limited;
+  if (!isSameOrigin(req)) return jsonError(403, "Cross-site request blocked.", { code: "bad_origin" });
 
-  let body: any;
-  try { body = await req.json(); } catch { return NextResponse.json({ error: "Invalid JSON" }, { status: 400 }); }
-  const parsed = ProcessEnquirySchema.safeParse(body);
-  if (!parsed.success) return NextResponse.json({ error: "Invalid input", details: parsed.error.flatten() }, { status: 400 });
+  const body = await readJson(req);
+  if (!body.ok) return body.response;
 
-  const { rawText, source } = parsed.data;
+  const parsed = ProcessEnquirySchema.safeParse(body.data);
+  if (!parsed.success) {
+    return jsonError(400, "Please check the enquiry details and try again.", {
+      code: "invalid_input",
+      details: parsed.error.flatten(),
+    });
+  }
+
+  const { rawText, source, counsellorName } = parsed.data;
   const cleaned = sanitizePastedText(rawText);
 
-  const { data: extracted, usedFallback } = await processEnquiry(cleaned, source);
+  try {
+    await ensureSession(sessionId);
+    const extracted = await extractLead(cleaned, source, counsellorName);
+    // Score, priority and follow-up are computed in code - never trusted from the model.
+    const scoring = scoringFor({ ...extracted, rawText: cleaned });
 
-  const followUp = new Date(Date.now() + extracted.followUpDays * 86400000).toISOString().slice(0, 10);
-  const lead = await createLead({
-    sessionId,
-    source,
-    rawText: cleaned,
-    ...extracted,
-    followUpDate: followUp,
-  });
+    const lead = await createLead({
+      sessionId,
+      source,
+      rawText: cleaned,
+      ...extracted,
+      score: scoring.score,
+      priority: scoring.priority,
+      followUpDate: scoring.followUpDate,
+      isDemo: false,
+    });
 
-  const { addActivity } = await import("@/lib/db");
-  await addActivity(lead.id, sessionId, "ai_processed", usedFallback ? "Heuristic fallback used (Gemini unavailable)." : "Gemini extracted lead record, scored and drafted reply.");
+    await addActivity(
+      lead.id,
+      sessionId,
+      "ai_processed",
+      `Gemini extracted the enquiry, the app scored it ${scoring.score}/100 (${scoring.priority}) and drafted a reply.`,
+    );
 
-  return NextResponse.json({ lead, usedFallback });
+    return NextResponse.json({ lead, ai: { provider: "gemini", fields: "extracted" } }, { status: 201 });
+  } catch (error) {
+    if (error instanceof AiError) {
+      logServerError("leads:ai", error);
+      const status = error.code === "not_configured" ? 503 : 502;
+      return jsonError(status, error.userMessage, { code: error.code });
+    }
+    logServerError("leads:create", error);
+    return jsonError(503, friendlyError(error), { code: "create_failed" });
+  }
 }

@@ -8,7 +8,7 @@
   --card: #ffffff;
   --card-foreground: #0f172a;
   --muted: #eef1f6;
-  --muted-foreground: #64748b;
+  --muted-foreground: #55637a;
   --border: #e2e8f0;
   --primary: #1e3a8a;
   --primary-foreground: #ffffff;
@@ -18,7 +18,8 @@
   --ring: #1e3a8a;
   --sidebar: #0f1b3d;
   --sidebar-foreground: #e2e8f0;
-  --sidebar-muted: #94a3b8;
+  --sidebar-muted: #a8b3c7;
+  color-scheme: light;
 }
 
 .dark {
@@ -27,17 +28,18 @@
   --card: #111a2e;
   --card-foreground: #e2e8f0;
   --muted: #1a2540;
-  --muted-foreground: #94a3b8;
-  --border: #1f2a44;
+  --muted-foreground: #a3b1c9;
+  --border: #24304d;
   --primary: #60a5fa;
   --primary-foreground: #0b1220;
   --accent: #fbbf24;
   --accent-foreground: #0b1220;
-  --destructive: #ef4444;
+  --destructive: #f87171;
   --ring: #60a5fa;
   --sidebar: #060b18;
   --sidebar-foreground: #e2e8f0;
-  --sidebar-muted: #64748b;
+  --sidebar-muted: #8794ad;
+  color-scheme: dark;
 }
 
 @theme inline {
@@ -60,5 +62,33 @@
   --font-mono: var(--font-geist-mono);
 }
 
-body { background: var(--background); color: var(--foreground); font-family: var(--font-geist-sans), system-ui, sans-serif; }
-* { border-color: var(--border); }
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-geist-sans), system-ui, sans-serif;
+}
+
+* {
+  border-color: var(--border);
+}
+
+::selection {
+  background: color-mix(in srgb, var(--primary) 25%, transparent);
+}
+
+/* Keep native date/select controls legible in both themes. */
+input[type="date"]::-webkit-calendar-picker-indicator {
+  filter: invert(0);
+}
+.dark input[type="date"]::-webkit-calendar-picker-indicator {
+  filter: invert(1);
+}
+
+/* Recharts text inherits the theme colour. */
+.recharts-cartesian-axis-tick-value,
+.recharts-pie-label-text {
+  fill: var(--muted-foreground);
+}
+.recharts-default-tooltip {
+  color: var(--foreground) !important;
+}

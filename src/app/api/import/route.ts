@@ -1,61 +1,70 @@
 import { NextResponse } from "next/server";
-import { z } from "zod";
-import { CsvRowSchema } from "@/lib/validation";
-import { sanitizePastedText } from "@/lib/validation";
-import { processEnquiry } from "@/lib/ai";
-import { createLead, ensureSession } from "@/lib/db";
+import { cleanCsv } from "@/lib/csv";
+import { createLeadsBulk, ensureSession, existingContacts } from "@/lib/db";
 import { getSessionId } from "@/lib/session";
-import { rateLimit, clientKey } from "@/lib/rateLimit";
-import Papa from "papaparse";
+import { seedDemoLeads } from "@/lib/seedDemo";
+import { enforceRateLimit, friendlyError, isSameOrigin, jsonError, logServerError } from "@/lib/http";
 
 export const dynamic = "force-dynamic";
+const MAX_BYTES = 2 * 1024 * 1024;
 
 export async function POST(req: Request) {
   const sessionId = await getSessionId();
-  await ensureSession(sessionId);
-  const rl = rateLimit(clientKey(req, sessionId) + ":import", 5, 60000);
-  if (!rl.ok) return NextResponse.json({ error: "Too many requests." }, { status: 429 });
+  const limited = enforceRateLimit(req, sessionId, "import", 3, 60_000);
+  if (limited) return limited;
+  if (!isSameOrigin(req)) return jsonError(403, "Cross-site request blocked.", { code: "bad_origin" });
 
-  const formData = await req.formData().catch(() => null);
   let csvText = "";
-  if (formData) {
-    const file = formData.get("file");
-    if (file && typeof file !== "string") csvText = await (file as File).text();
-    else csvText = String(formData.get("text") ?? "");
-  } else {
-    const body = await req.json().catch(() => ({}));
-    csvText = String(body.text ?? "");
-  }
-
-  const parsed = Papa.parse(csvText, { header: true, skipEmptyLines: true });
-  const rows = parsed.data as any[];
-  const report = { total: rows.length, imported: 0, skipped: 0, errors: [] as string[] };
-  const created: any[] = [];
-
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i];
-    const v = CsvRowSchema.safeParse(row);
-    if (!v.success) { report.skipped++; report.errors.push(`Row ${i + 2}: invalid`); continue; }
-    // Build a text blob and run through AI for cleaning
-    const lines = Object.entries(row).map(([k, val]) => `${k}: ${val}`).join("\n");
-    const cleaned = sanitizePastedText(lines);
-    try {
-      const { data: extracted } = await processEnquiry(cleaned, "web_form");
-      const followUp = new Date(Date.now() + extracted.followUpDays * 86400000).toISOString().slice(0, 10);
-      const lead = await createLead({
-        sessionId,
-        source: "web_form",
-        rawText: cleaned,
-        ...extracted,
-        followUpDate: followUp,
-      });
-      created.push(lead);
-      report.imported++;
-    } catch (e: any) {
-      report.skipped++;
-      report.errors.push(`Row ${i + 2}: ${e?.message ?? "failed"}`);
+  try {
+    const contentType = req.headers.get("content-type") ?? "";
+    if (contentType.includes("multipart/form-data")) {
+      const formData = await req.formData();
+      const file = formData.get("file");
+      if (file && typeof file !== "string") {
+        if (file.size > MAX_BYTES) return jsonError(413, "That file is larger than 2 MB. Split it into smaller files.", { code: "file_too_large" });
+        csvText = await file.text();
+      } else {
+        csvText = String(formData.get("text") ?? "");
+      }
+    } else {
+      const body = (await req.json().catch(() => null)) as { text?: string } | null;
+      csvText = String(body?.text ?? "");
     }
+  } catch {
+    return jsonError(400, "Could not read the uploaded CSV.", { code: "bad_upload" });
   }
 
-  return NextResponse.json({ report, created });
+  if (!csvText.trim()) return jsonError(400, "Paste CSV text or choose a CSV file first.", { code: "empty_csv" });
+  if (csvText.length > MAX_BYTES) return jsonError(413, "That CSV is larger than 2 MB. Split it into smaller files.", { code: "file_too_large" });
+
+  try {
+    await seedDemoLeads().catch(() => undefined);
+    await ensureSession(sessionId);
+    const contacts = await existingContacts(sessionId);
+    const { rows, report, createdDates } = cleanCsv(csvText, {
+      existingEmails: contacts.emails,
+      existingPhones: contacts.phones,
+    });
+
+    if (report.total === 0) {
+      return jsonError(400, "No data rows found. The CSV needs a header row (name, email, country, course...) and at least one row.", {
+        code: "no_rows",
+        details: report,
+      });
+    }
+
+    const payload = rows.map((row, index) => ({
+      ...row,
+      sessionId,
+      isDemo: false,
+      createdAt: createdDates[index] ?? undefined,
+    }));
+    const imported = await createLeadsBulk(payload);
+    report.imported = imported;
+
+    return NextResponse.json({ report }, { headers: { "Cache-Control": "no-store" } });
+  } catch (error) {
+    logServerError("import", error);
+    return jsonError(503, friendlyError(error), { code: "import_failed" });
+  }
 }

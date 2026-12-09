@@ -1,50 +1,83 @@
 import { NextResponse } from "next/server";
-import { z } from "zod";
 import { LeadPatchSchema } from "@/lib/validation";
-import { getLead, updateLead, deleteLead, listActivities } from "@/lib/db";
+import { deleteLead, getLead, listActivities, updateLead } from "@/lib/db";
 import { getSessionId } from "@/lib/session";
-import { rateLimit, clientKey } from "@/lib/rateLimit";
+import { enforceRateLimit, friendlyError, isSameOrigin, jsonError, logServerError, readJson } from "@/lib/http";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(_req: Request, { params }: { params: Promise<{ id: string }> }) {
+type Params = { params: Promise<{ id: string }> };
+
+export async function GET(req: Request, { params }: Params) {
   const { id } = await params;
   const sessionId = await getSessionId();
-  const rl = rateLimit(clientKey(_req, sessionId) + ":lead:get", 60, 60000);
-  if (!rl.ok) return NextResponse.json({ error: "Too many requests." }, { status: 429 });
-  const lead = await getLead(id, sessionId);
-  if (!lead) return NextResponse.json({ error: "not found" }, { status: 404 });
-  const activities = await listActivities(id);
-  return NextResponse.json({ lead, activities });
-}
+  const limited = enforceRateLimit(req, sessionId, "lead:get", 120, 60_000);
+  if (limited) return limited;
 
-export async function PATCH(req: Request, { params }: { params: Promise<{ id: string }> }) {
-  const { id } = await params;
-  const sessionId = await getSessionId();
-  const rl = rateLimit(clientKey(req, sessionId) + ":lead:patch", 30, 60000);
-  if (!rl.ok) return NextResponse.json({ error: "Too many requests." }, { status: 429 });
-
-  let body: any;
-  try { body = await req.json(); } catch { return NextResponse.json({ error: "Invalid JSON" }, { status: 400 }); }
-  const parsed = LeadPatchSchema.safeParse(body);
-  if (!parsed.success) return NextResponse.json({ error: "Invalid input", details: parsed.error.flatten() }, { status: 400 });
-
-  const patch = parsed.data;
-  if (patch.status === undefined && patch.note === undefined && patch.replySent === undefined && Object.keys(patch).length === 0) {
-    return NextResponse.json({ error: "No fields to update" }, { status: 400 });
+  try {
+    const lead = await getLead(id, sessionId);
+    if (!lead) return jsonError(404, "That lead could not be found (it may have expired).", { code: "not_found" });
+    const activities = await listActivities(id);
+    return NextResponse.json({ lead, activities }, { headers: { "Cache-Control": "no-store" } });
+  } catch (error) {
+    logServerError("lead:get", error);
+    return jsonError(503, friendlyError(error), { code: "storage_unavailable" });
   }
-
-  const lead = await updateLead(id, sessionId, patch);
-  if (!lead) return NextResponse.json({ error: "not found or protected" }, { status: 404 });
-  return NextResponse.json({ lead });
 }
 
-export async function DELETE(req: Request, { params }: { params: Promise<{ id: string }> }) {
+export async function PATCH(req: Request, { params }: Params) {
   const { id } = await params;
   const sessionId = await getSessionId();
-  const rl = rateLimit(clientKey(req, sessionId) + ":lead:delete", 20, 60000);
-  if (!rl.ok) return NextResponse.json({ error: "Too many requests." }, { status: 429 });
-  const ok = await deleteLead(id, sessionId);
-  if (!ok) return NextResponse.json({ error: "not found or protected" }, { status: 404 });
-  return NextResponse.json({ ok: true });
+  const limited = enforceRateLimit(req, sessionId, "lead:patch", 40, 60_000);
+  if (limited) return limited;
+  if (!isSameOrigin(req)) return jsonError(403, "Cross-site request blocked.", { code: "bad_origin" });
+
+  const body = await readJson(req);
+  if (!body.ok) return body.response;
+  const parsed = LeadPatchSchema.safeParse(body.data);
+  if (!parsed.success) {
+    return jsonError(400, "Those changes aren't valid. Please review the fields.", {
+      code: "invalid_input",
+      details: parsed.error.flatten(),
+    });
+  }
+  const patch = parsed.data;
+  if (Object.keys(patch).length === 0) return jsonError(400, "No fields to update.", { code: "empty_patch" });
+
+  try {
+    if (patch.replySent) patch.status = patch.status ?? "contacted";
+    const result = await updateLead(id, sessionId, patch);
+    if (!result.ok) {
+      if (result.reason === "protected") {
+        return jsonError(403, "Demo leads are read-only. Create your own enquiry to edit a lead.", { code: "demo_read_only" });
+      }
+      return jsonError(404, "That lead could not be found.", { code: "not_found" });
+    }
+    return NextResponse.json({ lead: result.lead });
+  } catch (error) {
+    logServerError("lead:patch", error);
+    return jsonError(503, friendlyError(error), { code: "update_failed" });
+  }
+}
+
+export async function DELETE(req: Request, { params }: Params) {
+  const { id } = await params;
+  const sessionId = await getSessionId();
+  const limited = enforceRateLimit(req, sessionId, "lead:delete", 20, 60_000);
+  if (limited) return limited;
+  if (!isSameOrigin(req)) return jsonError(403, "Cross-site request blocked.", { code: "bad_origin" });
+
+  try {
+    const result = await deleteLead(id, sessionId);
+    if (!result.ok) {
+      if (result.reason === "protected") {
+        return jsonError(403, "Demo leads are read-only and can't be deleted.", { code: "demo_read_only" });
+      }
+      return jsonError(404, "That lead could not be found.", { code: "not_found" });
+    }
+    return NextResponse.json({ ok: true });
+  } catch (error) {
+    logServerError("lead:delete", error);
+    return jsonError(503, friendlyError(error), { code: "delete_failed" });
+  }
 }
